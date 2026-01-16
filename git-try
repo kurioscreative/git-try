@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+#
+# git-try: Cheap, disposable git sandboxes using APFS copy-on-write clones
+#
+# Usage: git try <command> [args]
+#
+# Commands:
+#   new [name]                    Create sandbox (defaults to timestamp)
+#   ls                            List all sandboxes
+#   keep <name> [branch] [--no-rm] Cherry-pick to branch, optionally keep sandbox
+#   discard <name>                Remove sandbox
+#   status [name]                 Show commits ahead of base
+#   sync [name]                   Fetch and rebase from origin
+#   path <name>                   Print sandbox path
+#   help                          Show this help
+
+set -euo pipefail
+
+VERSION="0.1.0"
+SCRIPT_NAME="git-try"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+log_info()  { echo -e "${BLUE}→${NC} $*"; }
+log_ok()    { echo -e "${GREEN}✓${NC} $*"; }
+log_warn()  { echo -e "${YELLOW}!${NC} $*" >&2; }
+log_error() { echo -e "${RED}✗${NC} $*" >&2; }
+
+die() { log_error "$@"; exit 1; }
+
+# Resolve base repo path (works from base or sandbox)
+resolve_base() {
+  local git_root
+  git_root=$(git rev-parse --show-toplevel 2>/dev/null) || die "Not in a git repository"
+
+  local try_dir="${git_root}-try"
+
+  # Check if we're inside a sandbox
+  if [[ -f "${git_root}/../.base" ]]; then
+    cat "${git_root}/../.base"
+  elif [[ -f "${try_dir}/.base" ]]; then
+    echo "$git_root"
+  else
+    echo "$git_root"
+  fi
+}
+
+# Get sandbox container directory
+sandbox_dir() {
+  echo "$(resolve_base)-try"
+}
+
+# Get path to specific sandbox
+sandbox_path() {
+  local name="$1"
+  echo "$(sandbox_dir)/${name}"
+}
+
+# Check if sandbox exists
+sandbox_exists() {
+  local name="$1"
+  [[ -d "$(sandbox_path "$name")" ]]
+}
+
+# List sandbox names
+list_sandboxes() {
+  local dir
+  dir=$(sandbox_dir)
+  [[ -d "$dir" ]] || return 0
+  find "$dir" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; 2>/dev/null | sort
+}
+
+# --- Commands ---
+
+cmd_new() {
+  local name="${1:-$(date +%Y%m%d-%H%M%S)}"
+  local base
+  base=$(resolve_base)
+  local target
+  target=$(sandbox_path "$name")
+  local try_dir
+  try_dir=$(sandbox_dir)
+
+  if sandbox_exists "$name"; then
+    die "Sandbox '$name' already exists"
+  fi
+
+  # Check for dirty working directory
+  if ! git -C "$base" diff --quiet 2>/dev/null || ! git -C "$base" diff --cached --quiet 2>/dev/null; then
+    log_warn "Base repo has uncommitted changes (they will be included in sandbox)"
+  fi
+
+  log_info "Creating sandbox '$name'..."
+
+  # Create sandbox directory
+  mkdir -p "$try_dir"
+
+  # Store base path for reference
+  echo "$base" > "${try_dir}/.base"
+
+  # APFS copy-on-write clone
+  cp -Rc "$base" "$target"
+
+  # Create try branch
+  local branch="try/${name}"
+  git -C "$target" checkout -b "$branch" 2>/dev/null || git -C "$target" checkout "$branch"
+
+  log_ok "Created sandbox at: $target"
+  log_info "Branch: $branch"
+  echo "$target"
+}
+
+cmd_ls() {
+  local sandboxes
+  sandboxes=$(list_sandboxes)
+
+  if [[ -z "$sandboxes" ]]; then
+    log_info "No sandboxes found"
+    return 0
+  fi
+
+  echo -e "${BLUE}Sandboxes:${NC}"
+  while IFS= read -r name; do
+    local path
+    path=$(sandbox_path "$name")
+    local branch
+    branch=$(git -C "$path" branch --show-current 2>/dev/null || echo "???")
+    local ahead
+    ahead=$(git -C "$path" rev-list --count HEAD ^HEAD@{upstream} 2>/dev/null || echo "?")
+
+    # Get short status
+    local status=""
+    if ! git -C "$path" diff --quiet 2>/dev/null; then
+      status=" ${YELLOW}(dirty)${NC}"
+    fi
+
+    echo -e "  ${GREEN}${name}${NC}: $branch (+$ahead commits)$status"
+  done <<< "$sandboxes"
+}
+
+cmd_keep() {
+  local name=""
+  local target_branch=""
+  local no_rm=false
+
+  # Parse arguments
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --no-rm) no_rm=true; shift ;;
+      *)
+        if [[ -z "$name" ]]; then
+          name="$1"
+        elif [[ -z "$target_branch" ]]; then
+          target_branch="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  [[ -n "$name" ]] || die "Usage: git try keep <name> [branch] [--no-rm]"
+  sandbox_exists "$name" || die "Sandbox '$name' does not exist"
+
+  local base
+  base=$(resolve_base)
+  local sandbox
+  sandbox=$(sandbox_path "$name")
+  local sandbox_branch
+  sandbox_branch=$(git -C "$sandbox" branch --show-current)
+
+  # Default to current branch in base
+  if [[ -z "$target_branch" ]]; then
+    target_branch=$(git -C "$base" branch --show-current)
+  fi
+
+  # Check for uncommitted changes in sandbox
+  if ! git -C "$sandbox" diff --quiet 2>/dev/null || ! git -C "$sandbox" diff --cached --quiet 2>/dev/null; then
+    die "Sandbox has uncommitted changes. Commit or stash them first."
+  fi
+
+  # Find merge base to determine which commits to cherry-pick
+  local merge_base
+  merge_base=$(git -C "$sandbox" merge-base HEAD "origin/${target_branch}" 2>/dev/null || \
+               git -C "$sandbox" merge-base HEAD "origin/master" 2>/dev/null || \
+               git -C "$sandbox" merge-base HEAD "origin/main" 2>/dev/null || \
+               git -C "$sandbox" rev-list --max-parents=0 HEAD | tail -1)
+
+  local commits
+  commits=$(git -C "$sandbox" rev-list --reverse "${merge_base}..HEAD" 2>/dev/null)
+
+  if [[ -z "$commits" ]]; then
+    log_warn "No commits to cherry-pick"
+    if [[ "$no_rm" == false ]]; then
+      log_info "Removing sandbox..."
+      rm -rf "$sandbox"
+    fi
+    return 0
+  fi
+
+  local commit_count
+  commit_count=$(echo "$commits" | wc -l | tr -d ' ')
+  log_info "Cherry-picking $commit_count commit(s) to '$target_branch'..."
+
+  # Fetch sandbox as a remote in base repo
+  git -C "$base" fetch "$sandbox" "$sandbox_branch" 2>/dev/null
+
+  # Checkout target branch
+  local original_branch
+  original_branch=$(git -C "$base" branch --show-current)
+
+  if [[ "$target_branch" != "$original_branch" ]]; then
+    git -C "$base" checkout "$target_branch" || die "Failed to checkout '$target_branch'"
+  fi
+
+  # Cherry-pick commits
+  if ! git -C "$base" cherry-pick $commits; then
+    log_error "Cherry-pick failed. Resolve conflicts, then run:"
+    log_error "  git cherry-pick --continue"
+    log_error "Or abort with:"
+    log_error "  git cherry-pick --abort"
+    exit 1
+  fi
+
+  log_ok "Applied $commit_count commit(s) to '$target_branch'"
+
+  # Cleanup
+  if [[ "$no_rm" == false ]]; then
+    rm -rf "$sandbox"
+    log_ok "Removed sandbox '$name'"
+  else
+    log_info "Sandbox kept at: $sandbox"
+  fi
+}
+
+cmd_discard() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Usage: git try discard <name>"
+  sandbox_exists "$name" || die "Sandbox '$name' does not exist"
+
+  local sandbox
+  sandbox=$(sandbox_path "$name")
+
+  log_info "Removing sandbox '$name'..."
+  rm -rf "$sandbox"
+  log_ok "Removed: $sandbox"
+}
+
+cmd_status() {
+  local name="${1:-}"
+
+  # If no name given, try to detect if we're in a sandbox
+  if [[ -z "$name" ]]; then
+    local git_root
+    git_root=$(git rev-parse --show-toplevel 2>/dev/null) || die "Not in a git repository"
+    if [[ -f "${git_root}/../.base" ]]; then
+      name=$(basename "$git_root")
+    else
+      die "Usage: git try status <name> (or run from inside a sandbox)"
+    fi
+  fi
+
+  sandbox_exists "$name" || die "Sandbox '$name' does not exist"
+
+  local sandbox
+  sandbox=$(sandbox_path "$name")
+  local branch
+  branch=$(git -C "$sandbox" branch --show-current)
+
+  echo -e "${BLUE}Sandbox:${NC} $name"
+  echo -e "${BLUE}Branch:${NC} $branch"
+  echo -e "${BLUE}Path:${NC} $sandbox"
+  echo ""
+
+  # Show commits ahead
+  echo -e "${BLUE}Commits:${NC}"
+  git -C "$sandbox" log --oneline --no-decorate HEAD ^HEAD@{upstream} 2>/dev/null || \
+    git -C "$sandbox" log --oneline --no-decorate -10
+
+  echo ""
+
+  # Show working tree status
+  echo -e "${BLUE}Status:${NC}"
+  git -C "$sandbox" status --short
+}
+
+cmd_sync() {
+  local name="${1:-}"
+
+  # If no name given, try to detect if we're in a sandbox
+  if [[ -z "$name" ]]; then
+    local git_root
+    git_root=$(git rev-parse --show-toplevel 2>/dev/null) || die "Not in a git repository"
+    if [[ -f "${git_root}/../.base" ]]; then
+      name=$(basename "$git_root")
+    else
+      die "Usage: git try sync <name> (or run from inside a sandbox)"
+    fi
+  fi
+
+  sandbox_exists "$name" || die "Sandbox '$name' does not exist"
+
+  local sandbox
+  sandbox=$(sandbox_path "$name")
+
+  log_info "Syncing sandbox '$name' with origin..."
+
+  git -C "$sandbox" fetch origin
+
+  local default_branch
+  default_branch=$(git -C "$sandbox" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's@^refs/remotes/origin/@@' || echo "main")
+
+  log_info "Rebasing onto origin/${default_branch}..."
+
+  if ! git -C "$sandbox" rebase "origin/${default_branch}"; then
+    log_error "Rebase failed. Resolve conflicts, then run:"
+    log_error "  cd $sandbox && git rebase --continue"
+    log_error "Or abort with:"
+    log_error "  cd $sandbox && git rebase --abort"
+    exit 1
+  fi
+
+  log_ok "Synced with origin/${default_branch}"
+}
+
+cmd_path() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Usage: git try path <name>"
+  sandbox_exists "$name" || die "Sandbox '$name' does not exist"
+
+  sandbox_path "$name"
+}
+
+cmd_help() {
+  cat <<EOF
+${SCRIPT_NAME} v${VERSION} - Cheap, disposable git sandboxes
+
+Usage: git try <command> [args]
+
+Commands:
+  new [name]                     Create a new sandbox (defaults to timestamp)
+  ls                             List all sandboxes with status
+  keep <name> [branch] [--no-rm] Cherry-pick commits to branch in base repo
+  discard <name>                 Remove a sandbox
+  status [name]                  Show sandbox commits and status
+  sync [name]                    Fetch origin and rebase sandbox
+  path <name>                    Print sandbox path (for: cd \$(git try path foo))
+  help                           Show this help
+
+Examples:
+  git try new feature-x          # Create sandbox, work in it
+  cd \$(git try path feature-x)   # Enter the sandbox
+  # ... make changes, commit ...
+  git try keep feature-x         # Cherry-pick to current branch, remove sandbox
+  git try keep feature-x develop # Cherry-pick to 'develop' branch
+  git try discard feature-x      # Just delete, discard all work
+
+Notes:
+  - Uses APFS copy-on-write clones (instant, zero disk cost until files change)
+  - Sandboxes live in <repo>-try/ directory alongside your repo
+  - Each sandbox gets a 'try/<name>' branch automatically
+EOF
+}
+
+# --- Main ---
+
+main() {
+  case "${1:-help}" in
+    new)     cmd_new "${@:2}" ;;
+    ls|list) cmd_ls ;;
+    keep)    cmd_keep "${@:2}" ;;
+    discard|rm|remove) cmd_discard "${@:2}" ;;
+    status|st) cmd_status "${@:2}" ;;
+    sync)    cmd_sync "${@:2}" ;;
+    path|dir|cd) cmd_path "${@:2}" ;;
+    help|-h|--help) cmd_help ;;
+    version|-v|--version) echo "${SCRIPT_NAME} v${VERSION}" ;;
+    *)
+      log_error "Unknown command: $1"
+      cmd_help
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
