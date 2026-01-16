@@ -1,506 +1,130 @@
 #!/usr/bin/env bash
 #
-# git-try: Cheap, disposable git sandboxes using APFS copy-on-write clones
+# git-try: Cheap worktree-like clones using APFS copy-on-write
 #
-# Philosophy:
-#   Sandboxes are immutable containers for units of work. They're cheap to create,
-#   so don't maintain them—recreate them. All reconciliation with upstream happens
-#   at one moment: when you `keep` the work.
+# Like git worktree, but instant and zero disk cost (until files change).
 #
-# Usage: git try <command> [args]
+# Usage:
+#   git try add [name] [branch]   Create sandbox, optionally checkout branch
+#   git try list                  List sandboxes
+#   git try remove <name>         Remove sandbox
+#   git try path <name>           Print sandbox path
 #
-# Commands:
-#   new [name]                     Create sandbox (defaults to timestamp)
-#   ls                             List all sandboxes
-#   keep <name> [branch] [--no-rm] Extract commits to branch (rebases first)
-#   discard <name>                 Remove sandbox
-#   status [name]                  Show commits and working tree
-#   refresh <name>                 Recreate sandbox from fresh main + replay commits
-#   path <name>                    Print sandbox path
-#   help                           Show this help
+# Inside a sandbox, use normal git commands. It's just a repo.
 
 set -euo pipefail
 
-VERSION="0.2.0"
-SCRIPT_NAME="git-try"
+VERSION="1.0.0"
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-NC='\033[0m' # No Color
+die() { echo "error: $*" >&2; exit 1; }
 
-log_info()  { echo -e "${BLUE}→${NC} $*"; }
-log_ok()    { echo -e "${GREEN}✓${NC} $*"; }
-log_warn()  { echo -e "${YELLOW}!${NC} $*" >&2; }
-log_error() { echo -e "${RED}✗${NC} $*" >&2; }
-log_dim()   { echo -e "${CYAN}$*${NC}"; }
+# Find base repo (works from base or sandbox)
+find_base() {
+  local root
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git repository"
 
-die() { log_error "$@"; exit 1; }
-
-# Resolve base repo path (works from base or sandbox)
-resolve_base() {
-  local git_root
-  git_root=$(git rev-parse --show-toplevel 2>/dev/null) || die "Not in a git repository"
-
-  local try_dir="${git_root}-try"
-
-  # Check if we're inside a sandbox
-  if [[ -f "${git_root}/../.base" ]]; then
-    cat "${git_root}/../.base"
-  elif [[ -f "${try_dir}/.base" ]]; then
-    echo "$git_root"
+  # If we're in a sandbox, .base file is in parent
+  if [[ -f "${root}/../.git-try-base" ]]; then
+    cat "${root}/../.git-try-base"
   else
-    echo "$git_root"
+    echo "$root"
   fi
 }
 
-# Get sandbox container directory
-sandbox_dir() {
-  echo "$(resolve_base)-try"
-}
+sandbox_dir() { echo "$(find_base)-try"; }
+sandbox_path() { echo "$(sandbox_dir)/$1"; }
 
-# Get path to specific sandbox
-sandbox_path() {
-  local name="$1"
-  echo "$(sandbox_dir)/${name}"
-}
+cmd_add() {
+  local name="${1:-$(date +%s)}"
+  local branch="${2:-}"
+  local base=$(find_base)
+  local target=$(sandbox_path "$name")
 
-# Check if sandbox exists
-sandbox_exists() {
-  local name="$1"
-  [[ -d "$(sandbox_path "$name")" ]]
-}
+  [[ -d "$target" ]] && die "sandbox '$name' already exists"
 
-# List sandbox names
-list_sandboxes() {
-  local dir
-  dir=$(sandbox_dir)
-  [[ -d "$dir" ]] || return 0
-  find "$dir" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; 2>/dev/null | sort
-}
+  mkdir -p "$(sandbox_dir)"
+  echo "$base" > "$(sandbox_dir)/.git-try-base"
 
-# Get default branch name (main or master)
-get_default_branch() {
-  local repo="$1"
-  git -C "$repo" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's@^refs/remotes/origin/@@' || echo "main"
-}
-
-# Find the branch point (where sandbox diverged from origin)
-find_branch_point() {
-  local sandbox="$1"
-  local default_branch
-  default_branch=$(get_default_branch "$sandbox")
-
-  # Try to find merge-base with origin's default branch
-  git -C "$sandbox" merge-base HEAD "origin/${default_branch}" 2>/dev/null || \
-    git -C "$sandbox" merge-base HEAD "origin/master" 2>/dev/null || \
-    git -C "$sandbox" merge-base HEAD "origin/main" 2>/dev/null || \
-    git -C "$sandbox" rev-list --max-parents=0 HEAD | tail -1
-}
-
-# Get commits since branch point
-get_sandbox_commits() {
-  local sandbox="$1"
-  local branch_point
-  branch_point=$(find_branch_point "$sandbox")
-  git -C "$sandbox" rev-list --reverse "${branch_point}..HEAD" 2>/dev/null
-}
-
-# --- Commands ---
-
-cmd_new() {
-  local name="${1:-$(date +%Y%m%d-%H%M%S)}"
-  local base
-  base=$(resolve_base)
-  local target
-  target=$(sandbox_path "$name")
-  local try_dir
-  try_dir=$(sandbox_dir)
-
-  if sandbox_exists "$name"; then
-    die "Sandbox '$name' already exists"
-  fi
-
-  # Check for dirty working directory
-  if ! git -C "$base" diff --quiet 2>/dev/null || ! git -C "$base" diff --cached --quiet 2>/dev/null; then
-    log_warn "Base repo has uncommitted changes (they will be included in sandbox)"
-  fi
-
-  log_info "Creating sandbox '$name'..."
-
-  # Create sandbox directory
-  mkdir -p "$try_dir"
-
-  # Store base path for reference
-  echo "$base" > "${try_dir}/.base"
-
-  # APFS copy-on-write clone (instant, zero disk cost)
+  # APFS copy-on-write clone
   cp -Rc "$base" "$target"
 
-  # Create try branch
-  local branch="try/${name}"
-  git -C "$target" checkout -b "$branch" 2>/dev/null || git -C "$target" checkout "$branch"
-
-  log_ok "Created sandbox at: $target"
-  log_info "Branch: $branch"
-  echo ""
-  log_dim "  cd \$(git try path $name)  # enter sandbox"
-  log_dim "  git try keep $name        # extract work when done"
-  log_dim "  git try discard $name     # or throw it away"
-}
-
-cmd_ls() {
-  local sandboxes
-  sandboxes=$(list_sandboxes)
-
-  if [[ -z "$sandboxes" ]]; then
-    log_info "No sandboxes found"
-    return 0
-  fi
-
-  echo -e "${BLUE}Sandboxes:${NC}"
-  while IFS= read -r name; do
-    local path
-    path=$(sandbox_path "$name")
-    local branch
-    branch=$(git -C "$path" branch --show-current 2>/dev/null || echo "???")
-
-    # Count commits since branch point
-    local commits
-    commits=$(get_sandbox_commits "$path" | wc -l | tr -d ' ')
-
-    # Get short status
-    local status=""
-    if ! git -C "$path" diff --quiet 2>/dev/null; then
-      status=" ${YELLOW}(dirty)${NC}"
-    fi
-
-    echo -e "  ${GREEN}${name}${NC}: ${commits} commit(s)${status}"
-  done <<< "$sandboxes"
-}
-
-cmd_keep() {
-  local name=""
-  local target_branch=""
-  local no_rm=false
-
-  # Parse arguments
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --no-rm) no_rm=true; shift ;;
-      *)
-        if [[ -z "$name" ]]; then
-          name="$1"
-        elif [[ -z "$target_branch" ]]; then
-          target_branch="$1"
-        fi
-        shift
-        ;;
-    esac
-  done
-
-  [[ -n "$name" ]] || die "Usage: git try keep <name> [branch] [--no-rm]"
-  sandbox_exists "$name" || die "Sandbox '$name' does not exist"
-
-  local base
-  base=$(resolve_base)
-  local sandbox
-  sandbox=$(sandbox_path "$name")
-  local sandbox_branch
-  sandbox_branch=$(git -C "$sandbox" branch --show-current)
-
-  # Default to current branch in base
-  if [[ -z "$target_branch" ]]; then
-    target_branch=$(git -C "$base" branch --show-current)
-  fi
-
-  # Check for uncommitted changes in sandbox
-  if ! git -C "$sandbox" diff --quiet 2>/dev/null || ! git -C "$sandbox" diff --cached --quiet 2>/dev/null; then
-    die "Sandbox has uncommitted changes. Commit or stash them first."
-  fi
-
-  # Check for uncommitted changes in base
-  if ! git -C "$base" diff --quiet 2>/dev/null || ! git -C "$base" diff --cached --quiet 2>/dev/null; then
-    die "Base repo has uncommitted changes. Commit or stash them first."
-  fi
-
-  local commits
-  commits=$(get_sandbox_commits "$sandbox")
-
-  if [[ -z "$commits" ]]; then
-    log_warn "No commits to extract"
-    if [[ "$no_rm" == false ]]; then
-      log_info "Removing empty sandbox..."
-      rm -rf "$sandbox"
-    fi
-    return 0
-  fi
-
-  local commit_count
-  commit_count=$(echo "$commits" | wc -l | tr -d ' ')
-
-  # Step 1: Fetch latest in base repo and update target branch
-  log_info "Updating base repo..."
-  git -C "$base" fetch origin 2>/dev/null || true
-
-  # Step 2: Checkout and update target branch in base
-  local original_branch
-  original_branch=$(git -C "$base" branch --show-current)
-
-  if [[ "$target_branch" != "$original_branch" ]]; then
-    git -C "$base" checkout "$target_branch" || die "Failed to checkout '$target_branch'"
-  fi
-
-  # Pull latest if tracking branch exists
-  if git -C "$base" rev-parse --verify "origin/${target_branch}" &>/dev/null; then
-    log_info "Fast-forwarding '$target_branch' to origin..."
-    git -C "$base" merge --ff-only "origin/${target_branch}" 2>/dev/null || true
-  fi
-
-  # Step 3: Rebase sandbox commits onto updated target
-  log_info "Rebasing $commit_count commit(s) onto '$target_branch'..."
-
-  # Create patches from sandbox
-  local patch_dir
-  patch_dir=$(mktemp -d)
-  git -C "$sandbox" format-patch -o "$patch_dir" $(find_branch_point "$sandbox")..HEAD --quiet
-
-  # Apply patches to base
-  if ! git -C "$base" am "$patch_dir"/*.patch 2>/dev/null; then
-    log_error "Patch application failed. Resolve conflicts, then run:"
-    log_error "  cd $base && git am --continue"
-    log_error "Or abort with:"
-    log_error "  cd $base && git am --abort"
-    rm -rf "$patch_dir"
-    exit 1
-  fi
-
-  rm -rf "$patch_dir"
-  log_ok "Applied $commit_count commit(s) to '$target_branch'"
-
-  # Cleanup
-  if [[ "$no_rm" == false ]]; then
-    rm -rf "$sandbox"
-    log_ok "Removed sandbox '$name'"
-  else
-    log_info "Sandbox kept at: $sandbox"
-  fi
-}
-
-cmd_discard() {
-  local name="${1:-}"
-  [[ -n "$name" ]] || die "Usage: git try discard <name>"
-  sandbox_exists "$name" || die "Sandbox '$name' does not exist"
-
-  local sandbox
-  sandbox=$(sandbox_path "$name")
-
-  # Show what we're discarding
-  local commits
-  commits=$(get_sandbox_commits "$sandbox" | wc -l | tr -d ' ')
-
-  if [[ "$commits" -gt 0 ]]; then
-    log_warn "Discarding $commits commit(s):"
-    git -C "$sandbox" log --oneline -5 $(find_branch_point "$sandbox")..HEAD 2>/dev/null || true
-    local remaining=$((commits - 5))
-    if [[ $remaining -gt 0 ]]; then
-      echo "  ... and $remaining more"
-    fi
-  fi
-
-  log_info "Removing sandbox '$name'..."
-  rm -rf "$sandbox"
-  log_ok "Discarded"
-}
-
-cmd_status() {
-  local name="${1:-}"
-
-  # If no name given, try to detect if we're in a sandbox
-  if [[ -z "$name" ]]; then
-    local git_root
-    git_root=$(git rev-parse --show-toplevel 2>/dev/null) || die "Not in a git repository"
-    if [[ -f "${git_root}/../.base" ]]; then
-      name=$(basename "$git_root")
+  # Checkout branch/ref if specified
+  if [[ -n "$branch" ]]; then
+    if git -C "$target" show-ref --verify --quiet "refs/heads/$branch"; then
+      # Local branch exists — check it out
+      git -C "$target" checkout "$branch"
+    elif git -C "$target" rev-parse --verify "$branch" &>/dev/null; then
+      # Valid ref (remote branch, tag, commit) — create local branch from it
+      # Force checkout since we want a clean start from that ref
+      git -C "$target" checkout -f -b "$name" "$branch"
     else
-      die "Usage: git try status <name> (or run from inside a sandbox)"
+      # Nothing exists — create new branch
+      git -C "$target" checkout -b "$branch"
     fi
   fi
 
-  sandbox_exists "$name" || die "Sandbox '$name' does not exist"
-
-  local sandbox
-  sandbox=$(sandbox_path "$name")
-  local branch
-  branch=$(git -C "$sandbox" branch --show-current)
-  local branch_point
-  branch_point=$(find_branch_point "$sandbox")
-
-  echo -e "${BLUE}Sandbox:${NC} $name"
-  echo -e "${BLUE}Branch:${NC} $branch"
-  echo -e "${BLUE}Path:${NC} $sandbox"
-  echo ""
-
-  # Show commits since branch point
-  echo -e "${BLUE}Commits (since branch point):${NC}"
-  local commits
-  commits=$(git -C "$sandbox" log --oneline --no-decorate "${branch_point}..HEAD" 2>/dev/null)
-  if [[ -n "$commits" ]]; then
-    echo "$commits"
-  else
-    echo "  (none)"
-  fi
-
-  echo ""
-
-  # Show working tree status
-  echo -e "${BLUE}Working tree:${NC}"
-  local status
-  status=$(git -C "$sandbox" status --short)
-  if [[ -n "$status" ]]; then
-    echo "$status"
-  else
-    echo "  (clean)"
-  fi
+  echo "$target"
 }
 
-cmd_refresh() {
+cmd_list() {
+  local dir=$(sandbox_dir)
+  [[ -d "$dir" ]] || { echo "no sandboxes"; return 0; }
+
+  for d in "$dir"/*/; do
+    [[ -d "$d" ]] || continue
+    local name=$(basename "$d")
+    local branch=$(git -C "$d" branch --show-current 2>/dev/null || echo "?")
+    echo "$name  ($branch)"
+  done
+}
+
+cmd_remove() {
   local name="${1:-}"
-  [[ -n "$name" ]] || die "Usage: git try refresh <name>"
-  sandbox_exists "$name" || die "Sandbox '$name' does not exist"
+  [[ -n "$name" ]] || die "usage: git try remove <name>"
 
-  local base
-  base=$(resolve_base)
-  local sandbox
-  sandbox=$(sandbox_path "$name")
+  local target=$(sandbox_path "$name")
+  [[ -d "$target" ]] || die "sandbox '$name' not found"
 
-  # Check for uncommitted changes in sandbox
-  if ! git -C "$sandbox" diff --quiet 2>/dev/null || ! git -C "$sandbox" diff --cached --quiet 2>/dev/null; then
-    die "Sandbox has uncommitted changes. Commit or stash them first."
-  fi
-
-  # Get commits to replay
-  local commits
-  commits=$(get_sandbox_commits "$sandbox")
-
-  if [[ -z "$commits" ]]; then
-    log_warn "No commits to replay. Just recreating from fresh main."
-  fi
-
-  local commit_count=0
-  if [[ -n "$commits" ]]; then
-    commit_count=$(echo "$commits" | wc -l | tr -d ' ')
-  fi
-
-  # Save patches
-  local patch_dir
-  patch_dir=$(mktemp -d)
-  if [[ "$commit_count" -gt 0 ]]; then
-    git -C "$sandbox" format-patch -o "$patch_dir" $(find_branch_point "$sandbox")..HEAD --quiet
-  fi
-
-  log_info "Refreshing sandbox '$name' from latest main..."
-
-  # Update base repo
-  git -C "$base" fetch origin 2>/dev/null || true
-
-  # Remove old sandbox
-  rm -rf "$sandbox"
-
-  # Create fresh sandbox from base (which has latest origin info)
-  cp -Rc "$base" "$sandbox"
-
-  # Checkout fresh try branch from origin's default branch
-  local default_branch
-  default_branch=$(get_default_branch "$sandbox")
-
-  git -C "$sandbox" checkout "origin/${default_branch}" 2>/dev/null || \
-    git -C "$sandbox" checkout "${default_branch}" 2>/dev/null || true
-  git -C "$sandbox" checkout -B "try/${name}" 2>/dev/null
-
-  # Replay commits
-  if [[ "$commit_count" -gt 0 ]]; then
-    log_info "Replaying $commit_count commit(s)..."
-
-    if ! git -C "$sandbox" am "$patch_dir"/*.patch 2>/dev/null; then
-      log_error "Replay failed. Resolve conflicts in sandbox:"
-      log_error "  cd $sandbox && git am --continue"
-      log_error "Or abort with:"
-      log_error "  cd $sandbox && git am --abort"
-      rm -rf "$patch_dir"
-      exit 1
-    fi
-  fi
-
-  rm -rf "$patch_dir"
-  log_ok "Refreshed '$name' onto latest ${default_branch} with $commit_count commit(s)"
+  rm -rf "$target"
+  echo "removed $name"
 }
 
 cmd_path() {
   local name="${1:-}"
-  [[ -n "$name" ]] || die "Usage: git try path <name>"
-  sandbox_exists "$name" || die "Sandbox '$name' does not exist"
+  [[ -n "$name" ]] || die "usage: git try path <name>"
 
-  sandbox_path "$name"
+  local target=$(sandbox_path "$name")
+  [[ -d "$target" ]] || die "sandbox '$name' not found"
+
+  echo "$target"
 }
 
 cmd_help() {
-  echo -e "${SCRIPT_NAME} v${VERSION} - Immutable, disposable git sandboxes
+  cat <<'EOF'
+git-try: Cheap worktree-like clones using APFS copy-on-write
 
-${BLUE}Philosophy:${NC}
-  Sandboxes are cheap (APFS copy-on-write), so treat them as immutable.
-  Don't sync or maintain them—recreate them. All reconciliation happens
-  at one moment: when you extract work with 'keep'.
+Usage:
+  git try add [name] [branch]   Create sandbox (instant, zero disk cost)
+  git try list                  List sandboxes
+  git try remove <name>         Remove sandbox
+  git try path <name>           Print path (for: cd $(git try path foo))
 
-${BLUE}Usage:${NC} git try <command> [args]
+Examples:
+  git try add feature-x main    # sandbox from main branch
+  cd $(git try path feature-x)  # enter it
+  # ... work with normal git commands ...
+  git try remove feature-x      # clean up
 
-${BLUE}Commands:${NC}
-  new [name]                     Create a new sandbox (instant, zero disk cost)
-  ls                             List all sandboxes with commit counts
-  keep <name> [branch] [--no-rm] Extract commits to branch (rebases onto latest)
-  refresh <name>                 Recreate from fresh main, replay commits
-  discard <name>                 Remove a sandbox
-  status [name]                  Show sandbox commits and working tree
-  path <name>                    Print sandbox path
-
-${BLUE}Examples:${NC}
-  git try new feature-x          # Create sandbox
-  cd \$(git try path feature-x)   # Enter it
-  # ... make changes, commit ...
-  git try keep feature-x         # Extract to current branch
-  git try keep feature-x develop # Extract to 'develop' branch
-  git try discard feature-x      # Or throw it away
-
-${BLUE}For long-running work:${NC}
-  git try refresh feature-x      # Recreate from latest main, replay commits
-
-${BLUE}Key insight:${NC}
-  Creation is free. Don't maintain sandboxes—recreate them.
-  Sandboxes are containers for work, not long-lived workspaces."
+Inside a sandbox, use normal git commands. Rebase, merge, cherry-pick—your choice.
+EOF
 }
 
-# --- Main ---
-
-main() {
-  case "${1:-help}" in
-    new)     cmd_new "${@:2}" ;;
-    ls|list) cmd_ls ;;
-    keep)    cmd_keep "${@:2}" ;;
-    refresh) cmd_refresh "${@:2}" ;;
-    discard|rm|remove) cmd_discard "${@:2}" ;;
-    status|st) cmd_status "${@:2}" ;;
-    path|dir|cd) cmd_path "${@:2}" ;;
-    help|-h|--help) cmd_help ;;
-    version|-v|--version) echo "${SCRIPT_NAME} v${VERSION}" ;;
-    *)
-      log_error "Unknown command: $1"
-      cmd_help
-      exit 1
-      ;;
-  esac
-}
-
-main "$@"
+case "${1:-help}" in
+  add)    cmd_add "${@:2}" ;;
+  list|ls) cmd_list ;;
+  remove|rm) cmd_remove "${@:2}" ;;
+  path)   cmd_path "${@:2}" ;;
+  -h|--help|help) cmd_help ;;
+  -v|--version) echo "git-try $VERSION" ;;
+  *)      die "unknown command: $1" ;;
+esac
